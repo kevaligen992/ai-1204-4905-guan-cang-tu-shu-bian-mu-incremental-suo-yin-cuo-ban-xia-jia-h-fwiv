@@ -34,6 +34,17 @@
     "max_retained_epochs": 16,
     "strict_cache_invalidation": true
   },
+  "rollback_governance": {
+    "outside_catalog_action": "retain_guard",
+    "misprint_reason_prefixes": ["MISPRINT"],
+    "reason_action_overrides": {},
+    "guard_review_days": null,
+    "archive_requires_acknowledgement": true,
+    "manifest_archive": {
+      "unique_names": true,
+      "never_overwrite": true
+    }
+  },
   "search": {
     "rrf_k": 60,
     "lexical_weight": 1.0,

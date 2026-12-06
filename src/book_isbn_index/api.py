@@ -23,9 +23,14 @@ ROUTE_TABLE: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/v1/withdrawals", "summary": "List withdrawal fence orders and current watermark"},
     {"method": "POST", "path": "/api/v1/withdrawals", "summary": "Commit a half-open withdrawal fence with optimistic lock"},
     {"method": "POST", "path": "/api/v1/withdrawals/revoke", "summary": "Revoke an existing withdrawal fence order"},
-    {"method": "POST", "path": "/api/v1/epochs/revert", "summary": "Atomically revert active generation pointer"},
+    {"method": "GET", "path": "/api/v1/withdrawals/guards", "summary": "List rollback retention guards for outside-catalog orders"},
+    {"method": "POST", "path": "/api/v1/withdrawals/guards/release", "summary": "Deliberately release a retained guard via optimistic lock"},
+    {"method": "POST", "path": "/api/v1/epochs/revert", "summary": "Atomically revert active generation pointer and issue governed rollback manifest"},
+    {"method": "POST", "path": "/api/v1/epochs/revert/preview", "summary": "Dry-run governed rollback: recompute manifest plan without mutations"},
     {"method": "POST", "path": "/api/v1/search", "summary": "Hybrid BM25 + INT8 subject-vector RRF search"},
     {"method": "GET", "path": "/api/v1/ledger", "summary": "Inspect release reconciliation audit ledger"},
+    {"method": "POST", "path": "/api/v1/ledger/reconcile", "summary": "Recompute current-catalog reconciliation and export a unique archived manifest"},
+    {"method": "GET", "path": "/api/v1/manifests", "summary": "List separately archived rollback and reconciliation manifest files"},
     {"method": "POST", "path": "/api/v1/demo", "summary": "Execute end-to-end demo scenario"},
     {"method": "POST", "path": "/api/v1/degraded", "summary": "Execute degraded/misprint boundary scenario"},
 ]
@@ -55,6 +60,7 @@ def dispatch(
             "journal_mode": wm.journal_mode,
             "withdrawal_watermark": wm.watermark_seq,
             "active_epoch": active.epoch_id if active is not None else None,
+            "active_guard_isbn_count": len(rt.fences.active_guard_isbns()),
         }
 
     if verb == "GET" and route == "/routes":
@@ -109,13 +115,63 @@ def dispatch(
         status = HTTPStatus.OK if decision.accepted else HTTPStatus.CONFLICT
         return status, {"decision": decision.to_dict()}
 
+    if verb == "GET" and route == "/api/v1/withdrawals/guards":
+        isbn_filter = query_params.get("isbn13", [None])[0]
+        status_filter = query_params.get("status", [None])[0]
+        return HTTPStatus.OK, rt.list_guards(isbn13=isbn_filter, guard_status=status_filter)
+
+    if verb == "POST" and route == "/api/v1/withdrawals/guards/release":
+        order_id = str(body.get("order_id") or "")
+        if not order_id:
+            return HTTPStatus.BAD_REQUEST, {"error": "Missing required field 'order_id'"}
+        result = rt.release_guard(
+            order_id=order_id,
+            expected_version=int(body.get("expected_version", 0)),
+            operator=str(body.get("operator") or "api-operator"),
+        )
+        decision = result["decision"]
+        status = HTTPStatus.OK if decision["accepted"] else HTTPStatus.CONFLICT
+        return status, result
+
+    if verb == "POST" and route == "/api/v1/epochs/revert/preview":
+        target = str(body.get("target_epoch") or body.get("target") or "")
+        if not target:
+            return HTTPStatus.BAD_REQUEST, {"error": "Missing required field 'target_epoch'"}
+        policy_name = body.get("outside_order_policy") or body.get("policy") or body.get("disposition_policy")
+        result = rt.preview_rollback(
+            target_epoch_id=target,
+            reason=str(body.get("reason") or "API_ROLLBACK_PREVIEW"),
+            as_of=str(body.get("as_of") or "2026-03-15T10:00:00Z"),
+            outside_order_policy=policy_name or None,
+        )
+        if result.get("status_code") == "TARGET_EPOCH_NOT_FOUND":
+            return HTTPStatus.NOT_FOUND, result
+        return HTTPStatus.OK, result
+
     if verb == "POST" and route == "/api/v1/epochs/revert":
-        target = str(body.get("target_epoch") or "")
+        target = str(body.get("target_epoch") or body.get("target") or "")
         if not target:
             return HTTPStatus.BAD_REQUEST, {"error": "Missing required field 'target_epoch'"}
         reason = str(body.get("reason") or "API_EPOCH_ROLLBACK")
         as_of = str(body.get("as_of") or "2026-03-15T10:00:00Z")
-        result = rt.revert_epoch(target_epoch_id=target, reason=reason, as_of=as_of)
+        policy_name = body.get("outside_order_policy") or body.get("policy") or body.get("disposition_policy")
+        acknowledged = bool(
+            body.get("archive_acknowledged", False)
+            or body.get("acknowledge_archive", False)
+            or body.get("acknowledged", False)
+        )
+        try:
+            result = rt.revert_epoch(
+                target_epoch_id=target,
+                reason=reason,
+                as_of=as_of,
+                outside_order_policy=policy_name or None,
+                archive_acknowledged=acknowledged,
+                operator=str(body.get("operator") or "api-operator"),
+                rollback_id=body.get("rollback_id") or None,
+            )
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc), "status_code": "GOVERNANCE_VALIDATION_FAILED"}
         receipt = result["revert_receipt"]
         if receipt["status_code"] == "TARGET_EPOCH_NOT_FOUND":
             return HTTPStatus.NOT_FOUND, result
@@ -140,6 +196,20 @@ def dispatch(
         limit = int(query_params.get("limit", ["20"])[0])
         entries = [entry.to_dict() for entry in rt.ledger.recent_entries(limit=limit)]
         return HTTPStatus.OK, {"entry_count": len(entries), "entries": entries}
+
+    if verb == "POST" and route == "/api/v1/ledger/reconcile":
+        as_of = str(body.get("as_of") or "2026-03-15T10:00:00Z")
+        event_type = str(body.get("event_type") or "MANUAL_RECONCILE")
+        result = rt.reconcile_current_catalog(as_of=as_of, event_type=event_type)
+        if result.get("status_code") == "NO_ACTIVE_EPOCH":
+            return HTTPStatus.CONFLICT, result
+        return HTTPStatus.OK, result
+
+    if verb == "GET" and route == "/api/v1/manifests":
+        kind = query_params.get("kind", [None])[0]
+        limit = int(query_params.get("limit", ["50"])[0])
+        entries = [entry.to_dict() for entry in rt.ledger.list_archives(kind=kind, limit=limit)]
+        return HTTPStatus.OK, {"archive_count": len(entries), "archives": entries, "manifests": entries}
 
     if verb == "POST" and route == "/api/v1/demo":
         return HTTPStatus.OK, rt.run_demo_scenario()

@@ -7,11 +7,18 @@ from typing import Any, Mapping, Sequence
 from book_isbn_index.core.marc_store_db import MarcStoreDatabase
 from book_isbn_index.withdrawal_fence.contracts import (
     FenceCommitDecision,
+    OrderDisposition,
+    RollbackGovernancePolicy,
     WithdrawalFenceOrder,
     WithdrawalFenceRecord,
+    WithdrawalGuardRecord,
     WithdrawalWatermarkState,
 )
 from book_isbn_index.withdrawal_fence.fence_engine import WithdrawalFenceEngine
+from book_isbn_index.withdrawal_fence.guard_adjudicator import (
+    adjudicate_orders,
+    summarize_dispositions,
+)
 
 
 class WithdrawalFenceService:
@@ -81,3 +88,100 @@ class WithdrawalFenceService:
             "active_withdrawn_isbns": sorted({rec.isbn13 for rec in active}),
             "active_orders": [rec.to_dict() for rec in active],
         }
+
+    # ------------------------------------------------------------------
+    # Rollback governance: adjudicate outside-catalog orders and guards
+    # ------------------------------------------------------------------
+
+    def active_order_records(self) -> list[WithdrawalFenceRecord]:
+        """Return every ACTIVE-status fence order (including future windows)."""
+        return [rec for rec in self._engine.list_all_fences() if rec.status == "ACTIVE"]
+
+    def adjudicate_rollback_orders(
+        self,
+        restored_isbns: Sequence[str] | set[str],
+        as_of_iso: str,
+        policy: RollbackGovernancePolicy,
+        orders: Sequence[WithdrawalFenceRecord] | None = None,
+    ) -> list[OrderDisposition]:
+        """Rule on every active order against the ISBN set of the restored epoch."""
+        source = orders if orders is not None else self.active_order_records()
+        return adjudicate_orders(source, restored_isbns, as_of_iso=as_of_iso, policy=policy)
+
+    def disposition_count_sheet(self, dispositions: Sequence[OrderDisposition]) -> dict[str, int]:
+        return summarize_dispositions(dispositions)
+
+    def apply_rollback_dispositions(
+        self,
+        dispositions: Sequence[OrderDisposition],
+        rollback_id: str,
+        review_days: int | None = None,
+        operator: str = "rollback-governance",
+    ) -> dict[str, dict[str, Any]]:
+        """Persist guard registry rows and apply archive rulings atomically.
+
+        Returns an ``order_id -> application outcome`` map used to finalize the
+        per-order entries in the rollback manifest.
+        """
+        guard_records, archive_decisions = self._engine.record_rollback_dispositions(
+            dispositions=dispositions,
+            rollback_id=rollback_id,
+            review_days=review_days,
+            operator=operator,
+        )
+        archive_by_order = {d.order_id: d for d in archive_decisions}
+        guards_by_order = {g.order_id: g for g in guard_records}
+        outcomes: dict[str, dict[str, Any]] = {}
+        for disp in dispositions:
+            if disp.in_restored_catalog:
+                outcomes[disp.order_id] = {
+                    "apply_status": "APPLIED",
+                    "apply_message": "Order remains ACTIVE and continues enforcing the withdrawal in the restored catalog",
+                    "guard_status": None,
+                }
+                continue
+            guard = guards_by_order.get(disp.order_id)
+            if disp.decision == "ARCHIVE_ORDER":
+                decision = archive_by_order.get(disp.order_id)
+                ok = decision is not None and decision.accepted
+                outcomes[disp.order_id] = {
+                    "apply_status": "APPLIED" if ok else "FAILED",
+                    "apply_message": decision.message if decision is not None else "Archive ruling was not executed",
+                    "guard_status": guard.guard_status if guard is not None else None,
+                    "watermark_seq": decision.watermark_seq if decision is not None else None,
+                }
+            else:
+                outcomes[disp.order_id] = {
+                    "apply_status": "APPLIED",
+                    "apply_message": (
+                        f"Guard registry upserted (rollback_count={guard.rollback_count})"
+                        if guard is not None
+                        else "Guard retained"
+                    ),
+                    "guard_status": guard.guard_status if guard is not None else "ACTIVE_GUARD",
+                    "guard_id": guard.guard_id if guard is not None else None,
+                }
+        return outcomes
+
+    def list_guards(
+        self,
+        isbn13: str | None = None,
+        guard_status: str | None = None,
+    ) -> list[WithdrawalGuardRecord]:
+        return self._engine.list_guard_records(isbn13=isbn13, guard_status=guard_status)
+
+    def active_guard_isbns(self) -> set[str]:
+        return self._engine.active_guard_isbns()
+
+    def release_guard(
+        self,
+        order_id: str,
+        expected_version: int,
+        operator: str,
+    ) -> tuple[FenceCommitDecision, WithdrawalGuardRecord | None]:
+        """Deliberately retire a retained guard via optimistic-lock revoke."""
+        return self._engine.release_guard_record(
+            order_id=order_id,
+            expected_version=expected_version,
+            operator=operator,
+        )

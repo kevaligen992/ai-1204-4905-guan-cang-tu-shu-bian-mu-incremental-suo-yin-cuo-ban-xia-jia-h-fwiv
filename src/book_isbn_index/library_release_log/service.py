@@ -14,8 +14,11 @@ from book_isbn_index.library_release_log.audit_reconciler import (
 )
 from book_isbn_index.library_release_log.contracts import (
     CatalogReconciliationReport,
+    ManifestArchiveEntry,
     ReleaseLedgerRecord,
     ReleaseManifestSummary,
+    RollbackManifestReport,
+    RollbackManifestSummary,
 )
 from book_isbn_index.subject_quant_shard.contracts import SubjectQuantShard
 from book_isbn_index.withdrawal_fence.contracts import WithdrawalFenceRecord
@@ -79,6 +82,21 @@ class LibraryReleaseLogService:
 
     def verify_manifest(self, manifest_path: str | Path) -> dict[str, Any]:
         return self._repo.verify_manifest_file(manifest_path)
+
+    def record_rollback_manifest(
+        self,
+        report: RollbackManifestReport,
+    ) -> RollbackManifestSummary:
+        """Archive a governed rollback manifest as a separately retained file."""
+        return self._repo.record_rollback_manifest(report)
+
+    def list_archives(
+        self,
+        kind: str | None = None,
+        limit: int = 50,
+    ) -> list[ManifestArchiveEntry]:
+        """List all separately archived manifest files (rollbacks and reconciliations)."""
+        return self._repo.list_archive_entries(kind=kind, limit=limit)
 
     def latest_summary(self) -> dict[str, Any]:
         entries = self.recent_entries(limit=5)

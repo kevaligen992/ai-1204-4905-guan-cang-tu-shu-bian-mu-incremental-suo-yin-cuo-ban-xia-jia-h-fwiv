@@ -1,19 +1,55 @@
-"""M4 withdrawal_fence: Misprint/copyright withdrawal fencing, overlap guard, and optimistic locking."""
+"""M4 withdrawal_fence: Misprint/copyright withdrawal fencing, overlap guard, rollback adjudication, and optimistic locking."""
 
 from book_isbn_index.withdrawal_fence.contracts import (
+    DECISION_ARCHIVE_ORDER,
+    DECISION_KEEP_ACTIVE,
+    DECISION_RETAIN_AS_GUARD,
+    GUARD_STATUS_ACTIVE,
+    GUARD_STATUS_ARCHIVED,
+    GUARD_STATUS_RELEASED,
+    POLICY_ADJUDICATE_BY_REASON,
+    POLICY_ARCHIVE_ORDERS,
+    POLICY_RETAIN_GUARD,
     FenceCommitDecision,
     FenceOverlapConflict,
+    OrderDisposition,
+    RollbackGovernancePolicy,
     WithdrawalFenceOrder,
     WithdrawalFenceRecord,
+    WithdrawalGuardRecord,
     WithdrawalWatermarkState,
+    normalize_policy_action,
+)
+from book_isbn_index.withdrawal_fence.guard_adjudicator import (
+    adjudicate_order,
+    adjudicate_orders,
+    classify_window_state,
+    summarize_dispositions,
 )
 from book_isbn_index.withdrawal_fence.service import WithdrawalFenceService
 
 __all__ = [
+    "DECISION_ARCHIVE_ORDER",
+    "DECISION_KEEP_ACTIVE",
+    "DECISION_RETAIN_AS_GUARD",
+    "GUARD_STATUS_ACTIVE",
+    "GUARD_STATUS_ARCHIVED",
+    "GUARD_STATUS_RELEASED",
+    "POLICY_ADJUDICATE_BY_REASON",
+    "POLICY_ARCHIVE_ORDERS",
+    "POLICY_RETAIN_GUARD",
     "FenceCommitDecision",
     "FenceOverlapConflict",
+    "OrderDisposition",
+    "RollbackGovernancePolicy",
     "WithdrawalFenceOrder",
     "WithdrawalFenceRecord",
-    "WithdrawalFenceService",
+    "WithdrawalGuardRecord",
     "WithdrawalWatermarkState",
+    "normalize_policy_action",
+    "WithdrawalFenceService",
+    "adjudicate_order",
+    "adjudicate_orders",
+    "classify_window_state",
+    "summarize_dispositions",
 ]

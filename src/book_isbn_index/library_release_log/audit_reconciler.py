@@ -11,15 +11,19 @@ from book_isbn_index.catalog_epoch_revert.contracts import CatalogEpochRecord
 from book_isbn_index.core.marc_store_db import (
     MarcStoreDatabase,
     canonical_json_digest,
+    unique_archive_file_name,
     utc_now_iso,
-    write_json_atomic,
+    write_json_archive,
 )
 from book_isbn_index.isbn_inverted_packer.contracts import InvertedSegment
 from book_isbn_index.library_release_log.contracts import (
     CatalogReconciliationReport,
     InvariantCheckItem,
+    ManifestArchiveEntry,
     ReleaseLedgerRecord,
     ReleaseManifestSummary,
+    RollbackManifestReport,
+    RollbackManifestSummary,
 )
 from book_isbn_index.subject_quant_shard.contracts import SubjectQuantShard
 from book_isbn_index.withdrawal_fence.contracts import WithdrawalFenceRecord
@@ -162,19 +166,22 @@ class ReleaseAuditRepository:
 
         manifest_path_str: str | None = None
         if export_manifest:
-            safe_epoch = report.epoch_id.replace("/", "_")
-            safe_event = report.event_type.lower().replace("/", "_")
-            target = self.manifest_dir / f"release_{safe_epoch}_{safe_event}_wm{report.withdrawal_watermark}.json"
-            written = write_json_atomic(
-                target,
-                {
-                    "schema": "book_isbn_index.release_manifest.v1",
-                    "recorded_at": now_iso,
-                    "manifest_digest": manifest_digest,
-                    "reconciliation": report.to_dict(),
-                    "extra": extra_metadata or {},
-                },
+            # Every export gets a timestamp+nonce unique name so repeated rollbacks
+            # or reconciliation exports never overwrite an earlier archive.
+            file_name = unique_archive_file_name(
+                "release",
+                report.epoch_id,
+                report.event_type.lower(),
+                watermark=report.withdrawal_watermark,
             )
+            payload = {
+                "schema": "book_isbn_index.release_manifest.v1",
+                "recorded_at": now_iso,
+                "manifest_digest": manifest_digest,
+                "reconciliation": report.to_dict(),
+                "extra": extra_metadata or {},
+            }
+            written = write_json_archive(self.manifest_dir, file_name, payload)
             manifest_path_str = str(written)
 
         with self.db.transaction() as conn:
@@ -198,9 +205,28 @@ class ReleaseAuditRepository:
                     now_iso,
                 ),
             )
+            ledger_id = int(cursor.lastrowid)
+            if manifest_path_str is not None:
+                conn.execute(
+                    "INSERT INTO manifest_archive "
+                    "(kind, archive_key, file_name, file_path, digest, epoch_id, event_type, "
+                    " ref_id, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "RELEASE_RECONCILIATION",
+                        f"ledger-{ledger_id}",
+                        Path(manifest_path_str).name,
+                        manifest_path_str,
+                        manifest_digest,
+                        report.epoch_id,
+                        report.event_type,
+                        str(ledger_id),
+                        json.dumps({"ledger_id": ledger_id}, ensure_ascii=False, sort_keys=True),
+                        now_iso,
+                    ),
+                )
             row = conn.execute(
                 "SELECT * FROM release_ledger_entries WHERE ledger_id = ?",
-                (cursor.lastrowid,),
+                (ledger_id,),
             ).fetchone()
 
         ledger_rec = _row_to_ledger(row)
@@ -209,6 +235,107 @@ class ReleaseAuditRepository:
             manifest_path=manifest_path_str or "",
             manifest_digest=manifest_digest,
         )
+
+    def record_rollback_manifest(
+        self,
+        report: RollbackManifestReport,
+    ) -> RollbackManifestSummary:
+        """Archive one governed rollback manifest under a unique, never-overwritten file."""
+        now_iso = utc_now_iso()
+        report_dict = report.to_dict()
+        digest_material = {"schema": "book_isbn_index.rollback_manifest.v1", "rollback": report_dict}
+        manifest_digest = canonical_json_digest(digest_material)
+        file_name = unique_archive_file_name(
+            "rollback_manifest",
+            f"{report.from_epoch or 'none'}_to_{report.to_epoch}",
+            report.reason.lower(),
+        )
+        payload = {
+            "schema": "book_isbn_index.rollback_manifest.v1",
+            "rollback_id": report.rollback_id,
+            "recorded_at": now_iso,
+            "manifest_digest": manifest_digest,
+            "rollback": report_dict,
+        }
+        written = write_json_archive(self.manifest_dir, file_name, payload)
+        manifest_path_str = str(written)
+
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                "INSERT INTO manifest_archive "
+                "(kind, archive_key, file_name, file_path, digest, epoch_id, event_type, "
+                " ref_id, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "ROLLBACK_MANIFEST",
+                    report.rollback_id,
+                    Path(manifest_path_str).name,
+                    manifest_path_str,
+                    manifest_digest,
+                    report.to_epoch,
+                    f"ROLLBACK_{report.reason}",
+                    report.rollback_id,
+                    json.dumps(
+                        {
+                            "from_epoch": report.from_epoch,
+                            "to_epoch": report.to_epoch,
+                            "counts_reconciled": report.counts_reconciled,
+                            "outside_catalog_order_count": report.outside_catalog_order_count,
+                            "retained_guard_order_count": report.retained_guard_order_count,
+                            "archived_order_count": report.archived_order_count,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
+                    now_iso,
+                ),
+            )
+            archive_id = int(cursor.lastrowid)
+
+        return RollbackManifestSummary(
+            rollback_id=report.rollback_id,
+            manifest_path=manifest_path_str,
+            manifest_digest=manifest_digest,
+            archive_id=archive_id,
+            report=report,
+        )
+
+    def list_archive_entries(
+        self,
+        kind: str | None = None,
+        limit: int = 50,
+    ) -> list[ManifestArchiveEntry]:
+        conn = self.db.connect()
+        try:
+            if kind:
+                rows = conn.execute(
+                    "SELECT * FROM manifest_archive WHERE kind = ? ORDER BY archive_id DESC LIMIT ?",
+                    (kind, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM manifest_archive ORDER BY archive_id DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+            entries: list[ManifestArchiveEntry] = []
+            for row in rows:
+                entries.append(
+                    ManifestArchiveEntry(
+                        archive_id=int(row["archive_id"]),
+                        kind=str(row["kind"]),
+                        archive_key=str(row["archive_key"]),
+                        file_name=str(row["file_name"]),
+                        file_path=str(row["file_path"]),
+                        digest=str(row["digest"]),
+                        epoch_id=str(row["epoch_id"]) if row["epoch_id"] is not None else None,
+                        event_type=str(row["event_type"]) if row["event_type"] is not None else None,
+                        ref_id=str(row["ref_id"]) if row["ref_id"] is not None else None,
+                        created_at=str(row["created_at"]),
+                        detail=json.loads(str(row["detail_json"])),
+                    )
+                )
+            return entries
+        finally:
+            conn.close()
 
     def list_entries(self, limit: int = 50) -> list[ReleaseLedgerRecord]:
         conn = self.db.connect()
@@ -227,14 +354,24 @@ class ReleaseAuditRepository:
             return {"valid": False, "reason": "MANIFEST_NOT_FOUND", "path": str(target)}
         payload = json.loads(target.read_text(encoding="utf-8"))
         stored_digest = str(payload.get("manifest_digest") or "")
-        recomputed = canonical_json_digest(
-            {
-                "report": payload.get("reconciliation"),
-                "extra": payload.get("extra", {}),
-            }
-        )
+        schema = str(payload.get("schema") or "")
+        if schema == "book_isbn_index.rollback_manifest.v1":
+            recomputed = canonical_json_digest(
+                {"schema": schema, "rollback": payload.get("rollback")}
+            )
+            kind = "ROLLBACK_MANIFEST"
+        else:
+            recomputed = canonical_json_digest(
+                {
+                    "report": payload.get("reconciliation"),
+                    "extra": payload.get("extra", {}),
+                }
+            )
+            kind = "RELEASE_RECONCILIATION"
         return {
             "valid": stored_digest == recomputed,
+            "kind": kind,
+            "schema": schema,
             "path": str(target),
             "stored_digest": stored_digest,
             "recomputed_digest": recomputed,

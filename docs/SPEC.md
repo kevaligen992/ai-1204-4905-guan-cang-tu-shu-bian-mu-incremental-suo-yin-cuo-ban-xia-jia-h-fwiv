@@ -44,6 +44,17 @@
 - **IPS 曝光纠偏**：按历史曝光位 $p \ge 1$ 计算倾向度 $\pi(p) = \max(\pi_{\min}, p^{-\gamma})$，逆倾向权重 $w_{\text{ips}} = 1 / \pi(p)$，最终得分 $\text{RRF}(d) \cdot (1 + \alpha \ln(1 + \max(0, w_{\text{ips}} - 1)))$。
 - **空集语义**：检索零命中返回 `EMPTY_HIT_SET`；评估模块将 `EMPTY_HIT_SET`、`NO_RELEVANT_GROUND_TRUTH`、`EMPTY_HIT_AND_EMPTY_TRUTH` 与 `OK` 显式区分，宏平均仅对 `relevant_count > 0` 的查询求均值，零有效查询时安全归零。
 
+### 2.7 错版批次回滚治理、下架单裁定与清单留档 (`catalog_epoch_revert` + `withdrawal_fence` + `library_release_log`)
+- **回滚后重算基线**：世代指针原子切回目标旧世代后，回滚编排必须从该世代持久化的 `segment_payload_json` 重新装载倒排/量化段，并实时查询栅栏表得到 `as_of` 生效订单；回滚清单与核对结论一律基于本次重算，禁止复用任何历史清单中的 ISBN 集合（清单字段 `recomputation_basis=RECOMPUTED_FROM_ACTIVE_RESTORED_EPOCH_BUNDLE_AND_LIVE_FENCES`、`reused_legacy_manifest=false`）。回滚后的每次检索同样按激活世代段 + 实时栅栏计算，旧检索结果不缓存、不沿用。
+- **数量守恒台账**：对恢复后馆藏 $C$ 恒有 `published_active + withdrawn_in_catalog == catalog_total`（在馆可检索 + 在馆下架 = 恢复后馆藏总量）；全部 ACTIVE 下架单按是否属于恢复后馆藏划分为 `in_catalog_orders` 与 `outside_catalog_orders`，且 `retained_guard_orders + archived_orders == outside_catalog_orders`、`in_catalog_orders + outside_catalog_orders == total_orders`。
+- **下架单去留裁定策略** `rollback_governance.outside_catalog_action`：
+  - `retain_guard`（默认，系统裁定的安全基线）：已不在恢复后馆藏的下架令全部裁定 `RETAIN_AS_GUARD`（码 `OUTSIDE_ORDER_RETAINED_AS_GUARD`），原栅栏保持 `ACTIVE`，并按 `order_id` 幂等 upsert 到 `withdrawal_guards` 护栏登记表；同一订单多次回滚仅递增 `rollback_count`、保留 `first_rollback_id`，避免名单随回滚次数无限增长。日后重编批次若再次引入同一 ISBN，发布结果的 `guard_protection.guard_isbn_hits` 会显式报告，检索侧仍由实时栅栏屏蔽，错版不会再现。
+  - `adjudicate_by_reason`：按 `reason_action_overrides`（值为 `retain_guard`/`archive_orders`）逐原因裁定；`MISPRINT` 前缀的错版原因受安全下限保护，即使覆盖表要求归档也强制 `RETAIN_AS_GUARD`（码 `MISPRINT_GUARD_RETAINED`）；命中非错版归档覆盖的订单裁定 `ARCHIVE_ORDER`（码 `REASON_POLICY_ARCHIVED`）。
+  - `archive_orders`：随回滚清理全部馆外订单，逐条走与撤单一致的当前锁版本推进（水位单调 +1、锁版本 +1、订单置 `REVOKED`），护栏登记行置 `ARCHIVED`；该策略在 `archive_requires_acknowledgement=true`（默认）时必须由调用方显式 `archive_acknowledged=true`，否则在切换世代指针之前拒绝（`ARCHIVE_POLICY_REQUIRES_ACKNOWLEDGEMENT`，API 映射 400、CLI 退出码 2）。
+  - 在恢复后馆藏内的订单裁定 `KEEP_ACTIVE`（码 `WITHDRAWAL_STAYS_ENFORCED`），继续生效并计入 `withdrawn_in_catalog`。
+  - 护栏的长期去留只能通过 `POST /api/v1/withdrawals/guards/release`（或 CLI `guard-release`）携带乐观锁 `expected_version` 逐单释放：成功后底层订单 `FENCE_REVOKED`、护栏行置 `RELEASED`；重复释放返回 `GUARD_NOT_ACTIVE`。
+- **清单各自留档、绝不覆盖**：所有对账导出（`release_*`）与回滚清单（`rollback_manifest_*`）文件名均由 `前缀_世代_事件[_wmN]_UTC紧凑时间_随机nonce.json` 构成，经 `write_json_archive` 以唯一名临时文件 + 原子改名落盘，目标已存在时抛 `FileExistsError` 而不是替换；每份文件在 `manifest_archive` 表登记 `kind/archive_key/file_path/digest`。多次回滚或多次对账导出产生的文件路径互不相同，历史文件的摘要仍可由 `verify_manifest` 独立校验（回滚清单 schema `book_isbn_index.rollback_manifest.v1`，摘要材料为 `{"schema", "rollback"}`）。
+
 ## 3. SQLite WAL 持久化与退化原因码表
 
 | 状态/原因码 | 所属模块 | 含义 |
@@ -55,5 +66,13 @@
 | `INVALID_WINDOW_RANGE` | M4 | `effective_until <= effective_from` 非法空区间 |
 | `UPSTREAM_CONFIG_OR_WATERMARK_CHANGED` | M5 | 上游超参或下架水位变更，旧缓存失效 |
 | `EPOCH_REVERTED` | M5 | 激活世代指针已原子回退至目标历史世代 |
+| `ROLLBACK_PREVIEW` | M5/M7 | 回滚预演完成，仅生成清单计划，未切换指针、未变更栅栏 |
+| `OUTSIDE_ORDER_RETAINED_AS_GUARD` | M4/M7 | 馆外下架令按默认策略保留为错版防重现护栏并登记去重 |
+| `MISPRINT_GUARD_RETAINED` | M4/M7 | 错版前缀原因命中按原因裁定，安全下限强制保留护栏 |
+| `OUTSIDE_ORDER_ARCHIVED_ON_ROLLBACK` / `REASON_POLICY_ARCHIVED` | M4/M7 | 馆外下架令按显式归档策略/原因覆盖随回滚归档并撤单 |
+| `WITHDRAWAL_STAYS_ENFORCED` | M4/M7 | 下架令指向的 ISBN 仍在恢复后馆藏，继续屏蔽并计入在馆下架 |
+| `OUTSIDE_ORDER_ARCHIVED` | M4 | 回滚归档事务内以当前锁版本撤销馆外订单并推进水位 |
+| `GUARD_NOT_FOUND` / `GUARD_NOT_ACTIVE` | M4 | 护栏释放目标不存在或已处于 `ARCHIVED`/`RELEASED` 终态 |
+| `ARCHIVE_POLICY_REQUIRES_ACKNOWLEDGEMENT` | M5/M7 | 选择 `archive_orders` 但未显式确认错版再现风险，回滚被拒绝 |
 | `EMPTY_HIT_SET` / `NO_RELEVANT_GROUND_TRUTH` | M6 | 无命中或缺少正例真值，安全返回零分且不抛出除零异常 |
 | `RECONCILED_OK` / `INVARIANT_MISMATCH` | M7 | 跨模块数量守恒与世代对齐核验结论 |

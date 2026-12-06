@@ -17,10 +17,10 @@
 | MARC 编目增量解析 | 解析 MARC 增量报文、校验 ISBN-10/13 并执行多语偏移保真切分 | `POST /api/v1/catalog/publish` | `src/book_isbn_index/marc_delta_parser/marc_tokenizer.py` `src/book_isbn_index/marc_delta_parser/contracts.py` `src/book_isbn_index/marc_delta_parser/service.py` | `tests/test_marc_delta_parser.py` |
 | 书目倒排段打包 | 合并增量倒排 Posting、计算 BM25 IDF 与 Welford 文档权重归一化 | `POST /api/v1/catalog/publish` | `src/book_isbn_index/isbn_inverted_packer/posting_packer.py` `src/book_isbn_index/isbn_inverted_packer/contracts.py` `src/book_isbn_index/isbn_inverted_packer/service.py` | `tests/test_isbn_inverted_packer.py` |
 | 主题向量 INT8 分组量化 | 执行非对称/对称分组 INT8 量化、全零保护与 FP64 误差核验 | `POST /api/v1/catalog/publish` | `src/book_isbn_index/subject_quant_shard/int8_quantizer.py` `src/book_isbn_index/subject_quant_shard/contracts.py` `src/book_isbn_index/subject_quant_shard/service.py` | `tests/test_subject_quant_shard.py` |
-| 错版下架水位栅栏 | 写入 SQLite WAL 下架指令、拦截窗口重叠与陈旧版本提交 | `POST /api/v1/withdrawals` | `src/book_isbn_index/withdrawal_fence/fence_engine.py` `src/book_isbn_index/withdrawal_fence/contracts.py` `src/book_isbn_index/withdrawal_fence/service.py` | `tests/test_withdrawal_fence.py` |
-| 书目世代原子回滚 | 校验阶段 DAG 无环性、执行配置/水位缓存失效与世代指针回滚 | `POST /api/v1/epochs/revert` | `src/book_isbn_index/catalog_epoch_revert/epoch_controller.py` `src/book_isbn_index/catalog_epoch_revert/contracts.py` `src/book_isbn_index/catalog_epoch_revert/service.py` | `tests/test_catalog_epoch_revert.py` |
+| 错版下架水位栅栏 | 写入 SQLite WAL 下架指令、拦截窗口重叠与陈旧版本提交；回滚时裁定馆外下架单去留、维护去重护栏登记与护栏释放 | `POST /api/v1/withdrawals`、`GET /api/v1/withdrawals/guards`、`POST /api/v1/withdrawals/guards/release` | `src/book_isbn_index/withdrawal_fence/fence_engine.py` `src/book_isbn_index/withdrawal_fence/guard_adjudicator.py` `src/book_isbn_index/withdrawal_fence/contracts.py` `src/book_isbn_index/withdrawal_fence/service.py` | `tests/test_withdrawal_fence.py` `tests/test_rollback_governance.py` |
+| 书目世代原子回滚 | 校验阶段 DAG 无环性、执行配置/水位缓存失效与世代指针回滚；按恢复馆藏重算并产出治理回滚清单与裁定 | `POST /api/v1/epochs/revert`、`POST /api/v1/epochs/revert/preview` | `src/book_isbn_index/catalog_epoch_revert/epoch_controller.py` `src/book_isbn_index/catalog_epoch_revert/contracts.py` `src/book_isbn_index/catalog_epoch_revert/service.py` `src/book_isbn_index/cli.py` | `tests/test_catalog_epoch_revert.py` `tests/test_rollback_governance.py` |
 | 混合书目检索排序 | 执行 BM25 + INT8 向量 RRF/IPS 检索、屏蔽下架书目并计算安全指标 | `POST /api/v1/search` | `src/book_isbn_index/bibliographic_searcher/rrf_ranker.py` `src/book_isbn_index/bibliographic_searcher/contracts.py` `src/book_isbn_index/bibliographic_searcher/service.py` | `tests/test_bibliographic_searcher.py` |
-| 馆藏发布核验台账 | 对账倒排/量化/下架总数守恒，持久化 WAL 台账并原子导出 JSON 清单 | `GET /api/v1/ledger` | `src/book_isbn_index/library_release_log/audit_reconciler.py` `src/book_isbn_index/library_release_log/contracts.py` `src/book_isbn_index/library_release_log/service.py` | `tests/test_library_release_log.py` |
+| 馆藏发布核验台账 | 对账倒排/量化/下架总数守恒，持久化 WAL 台账并原子导出 JSON 清单；组装回滚清单、唯一留档全部清单并提供档案索引 | `GET /api/v1/ledger`、`POST /api/v1/ledger/reconcile`、`GET /api/v1/manifests` | `src/book_isbn_index/library_release_log/audit_reconciler.py` `src/book_isbn_index/library_release_log/rollback_manifest.py` `src/book_isbn_index/library_release_log/contracts.py` `src/book_isbn_index/library_release_log/service.py` | `tests/test_library_release_log.py` `tests/test_rollback_governance.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -40,7 +40,10 @@
 ## 4. 核心不变式与一致性约束
 
 - 跨模块守恒：`published_active + withdrawn_in_catalog == catalog_total`，且倒排段 ISBN 集合与 INT8 主题向量段 ISBN 集合完全一致。
-- 世代与水位一致性：激活世代指针在 SQLite WAL 事务内原子切换，任何时刻仅存在唯一 `is_active=1` 世代，且实时下架水位单调不减。
+- 回滚清单守恒：恢复后馆藏满足 `in_catalog_active + withdrawn_in_catalog == restored_catalog_total`；全部 ACTIVE 下架单满足 `in_catalog_orders + outside_catalog_orders == total_orders` 与 `retained_guard_orders + archived_orders == outside_catalog_orders`，每份清单的 `count_checks` 全部通过方可标记 `counts_reconciled=true`。
+- 下架单裁定安全基线：错版原因（`MISPRINT*` 前缀）的馆外下架令在任何策略下都保留为 `ACTIVE_GUARD`；默认策略 `retain_guard` 保留全部馆外订单并按 `order_id` 去重登记，重复回滚只累加 `rollback_count`；归档清理必须显式风险确认并经当前锁版本撤单，护栏释放只能走乐观锁工作流。
+- 清单留档不可覆盖：回滚清单与对账导出文件名均含 UTC 时间戳与随机 nonce，`write_json_archive` 拒绝覆盖已存在路径，`manifest_archive` 索引保证每份文件可按路径独立校验摘要；回滚后的核对与检索一律从恢复世代 bundle 和实时栅栏重算，不复用旧清单。
+- 世代与水位一致性：激活世代指针在 SQLite WAL 事务内原子切换，任何时刻仅存在唯一 `is_active=1` 世代，且实时下架水位单调不减（归档撤单与护栏释放同样推进水位）。
 - 数值与排序不变量：INT8 量化反量化严格保持真实 `0.0` 精确等于 `0.0`；BM25 原始分放大任意正倍数不改变 RRF 融合排序；Welford 归一化在 `1e9` 偏移下无 `NaN` 且均值归零。
 
 ## 5. 运行边界与非目标范围

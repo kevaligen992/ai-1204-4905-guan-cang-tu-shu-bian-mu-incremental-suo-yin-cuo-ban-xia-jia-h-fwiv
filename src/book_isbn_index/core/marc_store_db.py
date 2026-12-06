@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -83,6 +84,46 @@ CREATE TABLE IF NOT EXISTS release_ledger_entries (
     details_json TEXT NOT NULL,
     recorded_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS manifest_archive (
+    archive_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    archive_key TEXT NOT NULL UNIQUE,
+    file_name TEXT NOT NULL,
+    file_path TEXT NOT NULL UNIQUE,
+    digest TEXT NOT NULL,
+    epoch_id TEXT,
+    event_type TEXT,
+    ref_id TEXT,
+    detail_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_manifest_archive_kind
+    ON manifest_archive (kind, archive_id DESC);
+
+CREATE TABLE IF NOT EXISTS withdrawal_guards (
+    guard_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL UNIQUE,
+    isbn13 TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    effective_from TEXT NOT NULL,
+    effective_until TEXT,
+    window_state TEXT NOT NULL,
+    in_restored_catalog INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    guard_status TEXT NOT NULL,
+    rollback_id TEXT NOT NULL,
+    first_rollback_id TEXT NOT NULL,
+    rollback_count INTEGER NOT NULL DEFAULT 1,
+    review_due_at TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_withdrawal_guards_isbn_status
+    ON withdrawal_guards (isbn13, guard_status);
 """
 
 
@@ -122,6 +163,21 @@ DEFAULT_POLICY: dict[str, Any] = {
         "max_retained_epochs": 16,
         "strict_cache_invalidation": True,
     },
+    "rollback_governance": {
+        # 回滚后对“已不在恢复后馆藏中的下架令”的系统裁定策略：
+        # retain_guard=默认保留为错版防重现护栏（去重登记，控制名单增长）；
+        # archive_orders=随回滚归档清理（必须显式风险确认，且仍逐单留档）；
+        # adjudicate_by_reason=按 reason 前缀/覆盖表裁定，MISPRINT* 安全下限恒为保留。
+        "outside_catalog_action": "retain_guard",
+        "misprint_reason_prefixes": ["MISPRINT"],
+        "reason_action_overrides": {},
+        "guard_review_days": None,
+        "archive_requires_acknowledgement": True,
+        "manifest_archive": {
+            "unique_names": True,
+            "never_overwrite": True,
+        },
+    },
     "search": {
         "rrf_k": 60,
         "lexical_weight": 1.0,
@@ -157,6 +213,21 @@ def normalize_utc_timestamp(raw_value: str) -> str:
 def utc_now_iso() -> str:
     """Return current UTC timestamp in canonical ISO-8601 format."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def utc_compact_now() -> str:
+    """Return a filesystem-safe compact UTC timestamp: YYYYMMDDTHHMMSSZ."""
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def new_archive_nonce(length: int = 10) -> str:
+    """Return a cryptographically random hex nonce used to make archive filenames unique."""
+    return uuid.uuid4().hex[: max(4, int(length))]
+
+
+def new_rollback_id() -> str:
+    """Generate a unique rollback manifest identifier embedded in its archive filename."""
+    return f"RB-{utc_compact_now()}-{new_archive_nonce(8)}"
 
 
 def canonical_json_digest(payload: Any) -> str:
@@ -200,6 +271,46 @@ def write_json_atomic(target_path: Path, payload: dict[str, Any]) -> Path:
             os.unlink(tmp_name)
         raise
     return target_path
+
+
+def write_json_archive(target_dir: str | Path, file_name: str, payload: dict[str, Any]) -> Path:
+    """Persist a manifest under a unique archive name that is never overwritten.
+
+    The caller is expected to embed a timestamp + random nonce in ``file_name``.
+    A defensive ``FileExistsError`` is raised if the target already exists instead
+    of replacing it: every rollback or reconciliation export must remain a
+    separately retrievable archive because an overwrite is unrecoverable.
+    """
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / file_name
+    if target_path.exists():
+        raise FileExistsError(f"Archive manifest already exists, refusing to overwrite: {target_path}")
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".archive_", suffix=".tmp", dir=str(target_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        # The unique nonce in file_name guarantees the destination is absent;
+        # rename is atomic and never clobbers an existing archive.
+        os.rename(tmp_name, target_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return target_path
+
+
+def unique_archive_file_name(prefix: str, *parts: Any, watermark: int | None = None) -> str:
+    """Build a collision-free archive file name with compact UTC time and random nonce."""
+    safe_parts = [str(part).replace("/", "_").replace(" ", "_") for part in parts if part is not None and str(part) != ""]
+    segments = [prefix, *safe_parts]
+    if watermark is not None:
+        segments.append(f"wm{int(watermark)}")
+    segments.append(f"{utc_compact_now()}_{new_archive_nonce()}")
+    return "_".join(segments) + ".json"
 
 
 class MarcStoreDatabase:
